@@ -1,0 +1,20 @@
+# Compiled binaries
+traffic_controller
+tests/safety_monitor
+tests/event_injector
+
+# Object files
+*.o
+
+# Runtime logs
+traffic_log.txt
+
+# Editor / OS junk
+*.swp
+*.swo
+*~
+.DS_Store
+
+# IDE
+.vscode/
+.idea/

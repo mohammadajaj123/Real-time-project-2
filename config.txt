@@ -1,0 +1,24 @@
+# Real-Time Traffic Light Control System - Configuration
+# All timing values in seconds
+
+# Minimum duration for green light (before phase change).
+# Bigger value -> phases last longer -> all-red transitions happen less often.
+min_green_sec = 10
+
+# Duration of yellow light during transition
+yellow_sec = 2
+
+# All-red safety interval between phase changes (kept short to minimize dead time)
+all_red_sec = 1
+
+# Duration of pedestrian crossing phase
+ped_crossing_sec = 15
+
+# Maximum waiting time before any direction gets priority.
+# Must be larger than a full vehicle cycle (6 phases * 13s = 78s) plus the
+# PEDESTRIAN phase (~13s), otherwise starvation prevention kicks in and
+# overrides the scheduled PEDESTRIAN phase.
+max_wait_sec = 120
+
+# Maximum time to transition to emergency vehicle priority
+emergency_response_sec = 10
