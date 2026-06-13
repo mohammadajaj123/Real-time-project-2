@@ -5,11 +5,14 @@
 # Bigger value -> phases last longer -> all-red transitions happen less often.
 min_green_sec = 10
 
+# Duration of the first North-South phase only (applied once at startup)
+first_ns_green_sec = 20
+
 # Duration of yellow light during transition
-yellow_sec = 2
+yellow_sec = 3
 
 # All-red safety interval between phase changes (kept short to minimize dead time)
-all_red_sec = 1
+all_red_sec = 3
 
 # Duration of pedestrian crossing phase
 ped_crossing_sec = 15

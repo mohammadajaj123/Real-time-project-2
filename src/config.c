@@ -7,9 +7,11 @@
 
 void config_defaults(Config *cfg) {
     cfg->min_green_sec = 5;
+    cfg->first_ns_green_sec = 20;
     cfg->yellow_sec = 2;
     cfg->all_red_sec = 1;
     cfg->ped_crossing_sec = 15;
+    cfg->ped_clearance_sec = 3;     /* NEW: pedestrian clearance buffer */
     cfg->max_wait_sec = 60;
     cfg->emergency_response_sec = 10;
 }
@@ -52,9 +54,11 @@ static int apply_kv(Config *cfg, const char *key, const char *val) {
     }
 
     if      (strcmp(key, "min_green_sec") == 0)          cfg->min_green_sec = v;
+    else if (strcmp(key, "first_ns_green_sec") == 0)     cfg->first_ns_green_sec = v;
     else if (strcmp(key, "yellow_sec") == 0)             cfg->yellow_sec = v;
     else if (strcmp(key, "all_red_sec") == 0)            cfg->all_red_sec = v;
     else if (strcmp(key, "ped_crossing_sec") == 0)       cfg->ped_crossing_sec = v;
+    else if (strcmp(key, "ped_clearance_sec") == 0)      cfg->ped_clearance_sec = v;  /* NEW */
     else if (strcmp(key, "max_wait_sec") == 0)           cfg->max_wait_sec = v;
     else if (strcmp(key, "emergency_response_sec") == 0) cfg->emergency_response_sec = v;
     else {
@@ -120,9 +124,11 @@ int config_load(const char *path, Config *cfg) {
 void config_print(const Config *cfg) {
     printf("=== Config ===\n");
     printf("min_green_sec          = %d\n", cfg->min_green_sec);
+    printf("first_ns_green_sec     = %d\n", cfg->first_ns_green_sec);
     printf("yellow_sec             = %d\n", cfg->yellow_sec);
     printf("all_red_sec            = %d\n", cfg->all_red_sec);
     printf("ped_crossing_sec       = %d\n", cfg->ped_crossing_sec);
+    printf("ped_clearance_sec      = %d\n", cfg->ped_clearance_sec);  /* NEW */
     printf("max_wait_sec           = %d\n", cfg->max_wait_sec);
     printf("emergency_response_sec = %d\n", cfg->emergency_response_sec);
 }

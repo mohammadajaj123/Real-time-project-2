@@ -31,6 +31,8 @@ static void cleanup_all(void);
 static void on_signal(int sig);
 static void on_child_exit(int sig);
 
+static volatile int g_shutdown_requested = 0;
+
 int main(int argc, char *argv[]) {
     Config cfg;
 
@@ -70,9 +72,11 @@ int main(int argc, char *argv[]) {
 
     /* Copy config to shared memory */
     g_shared->min_green_sec = cfg.min_green_sec;
+    g_shared->first_ns_green_sec = cfg.first_ns_green_sec;
     g_shared->yellow_sec = cfg.yellow_sec;
     g_shared->all_red_sec = cfg.all_red_sec;
     g_shared->ped_crossing_sec = cfg.ped_crossing_sec;
+    g_shared->ped_clearance_sec = cfg.ped_clearance_sec;  /* NEW */
     g_shared->max_wait_sec = cfg.max_wait_sec;
     g_shared->emergency_response_sec = cfg.emergency_response_sec;
 
@@ -216,10 +220,13 @@ int main(int argc, char *argv[]) {
     printf("\n=== System running. Press Ctrl+C to stop. ===\n\n");
 
     /* Parent waits for signals */
-    while (g_shared->system_running) {
+    while (g_shared->system_running && !g_shutdown_requested) {
         sleep(1);
     }
-
+    
+    if (g_shutdown_requested) {
+        printf("\nShutdown requested, cleaning up...\n");
+    }
     cleanup_all();
     return 0;
 }
@@ -300,8 +307,7 @@ static void cleanup_all(void) {
 
 static void on_signal(int sig) {
     (void)sig;
-    printf("\nSignal received, initiating shutdown...\n");
-    cleanup_all();
+    g_shutdown_requested = 1;
 }
 
 static void on_child_exit(int sig) {

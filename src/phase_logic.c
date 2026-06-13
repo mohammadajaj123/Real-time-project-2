@@ -39,30 +39,14 @@ int is_signal_green_in_phase(SignalID sig, Phase p) {
 }
 
 void apply_phase(Phase p) {
+    LightState states[NUM_SIGNALS];
+
+    /* write the new state under the mutex */
     sem_mutex_lock(g_sem_id, SEM_SHM_WRITE);
 
     for (int i = 0; i < NUM_SIGNALS; i++) {
-        LightState state = is_signal_green_in_phase(i, p) ? GREEN : RED;
-        g_shared->signal_state[i] = state;
-
-        CommandMsg cmd;
-        cmd.mtype = i + 1;
-        cmd.signal_id = i;
-        cmd.new_state = state;
-        cmd.duration_ms = 0;
-        cmd.seq_num = 0;
-
-        if (msgsnd(g_mqid[MQ_COMMANDS], &cmd, sizeof(cmd) - sizeof(long), 0) == -1) {
-            perror("msgsnd(MQ_COMMANDS)");
-            LogMsg log_msg;
-            log_msg.mtype = 1;
-            log_msg.event_type = LOG_IPC_FAILURE;
-            set_log_timestamp(&log_msg);
-            log_msg.source_pid = getpid();
-            snprintf(log_msg.message, sizeof(log_msg.message),
-                "Failed to send command to signal %s", signal_to_string(i));
-            msgsnd(g_mqid[MQ_LOG], &log_msg, sizeof(log_msg) - sizeof(long), IPC_NOWAIT);
-        }
+        states[i] = is_signal_green_in_phase(i, p) ? GREEN : RED;
+        g_shared->signal_state[i] = states[i];
     }
 
     /* Pedestrian signal handling per reference Section 14:
@@ -87,52 +71,84 @@ void apply_phase(Phase p) {
     g_shared->last_state_change_time = time(NULL);
 
     sem_mutex_unlock(g_sem_id, SEM_SHM_WRITE);
+
+    /* send commands after releasing the mutex - msgsnd can block, and a
+     * traffic light needs the mutex to drain it (avoids deadlock) */
+    for (int i = 0; i < NUM_SIGNALS; i++) {
+        CommandMsg cmd;
+        cmd.mtype = i + 1;
+        cmd.signal_id = i;
+        cmd.new_state = states[i];
+        cmd.duration_ms = 0;
+        cmd.seq_num = 0;
+
+        if (msgsnd(g_mqid[MQ_COMMANDS], &cmd, sizeof(cmd) - sizeof(long), 0) == -1) {
+            perror("msgsnd(MQ_COMMANDS)");
+            LogMsg log_msg;
+            log_msg.mtype = 1;
+            log_msg.event_type = LOG_IPC_FAILURE;
+            set_log_timestamp(&log_msg);
+            log_msg.source_pid = getpid();
+            snprintf(log_msg.message, sizeof(log_msg.message),
+                "Failed to send command to signal %s", signal_to_string(i));
+            msgsnd(g_mqid[MQ_LOG], &log_msg, sizeof(log_msg) - sizeof(long), IPC_NOWAIT);
+        }
+    }
 }
 
 void send_yellow_then_red(void) {
-    time_t start = time(NULL);
+    time_t start;
     int yellow_duration = g_shared->yellow_sec;
     int all_red_duration = g_shared->all_red_sec;
+    int ped_clearance = g_shared->ped_clearance_sec;
+    int was_green[NUM_SIGNALS];
+    int had_green = 0;
 
+    /* yellow. ped_signal goes DONT_WALK now so no new pedestrians start;
+     * the ones already crossing finish during yellow + all-red + clearance */
     sem_mutex_lock(g_sem_id, SEM_SHM_WRITE);
-
-    /* Stop new pedestrian spawning the moment we start the yellow transition.
-     * Existing pedestrians on the crosswalk continue walking — the yellow +
-     * all-red interval gives them time to finish before the next phase. */
     for (int d = 0; d < NUM_DIRS; d++) {
         g_shared->ped_signal[d] = DONT_WALK;
     }
-
-    int had_green = 0;
     for (int i = 0; i < NUM_SIGNALS; i++) {
-        if (g_shared->signal_state[i] == GREEN) {
+        was_green[i] = (g_shared->signal_state[i] == GREEN);
+        if (was_green[i]) {
             had_green = 1;
-            CommandMsg cmd;
-            cmd.mtype = i + 1;
-            cmd.signal_id = i;
-            cmd.new_state = YELLOW;
-            cmd.duration_ms = 0;
-            cmd.seq_num = 0;
-
-            if (msgsnd(g_mqid[MQ_COMMANDS], &cmd, sizeof(cmd) - sizeof(long), 0) == -1) {
-                perror("msgsnd(YELLOW)");
-            }
             g_shared->signal_state[i] = YELLOW;
         }
     }
-
     g_shared->active_phase = PHASE_ALL_RED;
     sem_mutex_unlock(g_sem_id, SEM_SHM_WRITE);
 
+    /* send outside the mutex (see apply_phase) */
+    for (int i = 0; i < NUM_SIGNALS; i++) {
+        if (!was_green[i]) continue;
+        CommandMsg cmd;
+        cmd.mtype = i + 1;
+        cmd.signal_id = i;
+        cmd.new_state = YELLOW;
+        cmd.duration_ms = 0;
+        cmd.seq_num = 0;
+        if (msgsnd(g_mqid[MQ_COMMANDS], &cmd, sizeof(cmd) - sizeof(long), 0) == -1) {
+            perror("msgsnd(YELLOW)");
+        }
+    }
+
     /* Only wait if we actually had any green signal to yellow */
+    start = time(NULL);
     if (had_green) {
         while (time(NULL) - start < yellow_duration) {
             usleep(100000);
         }
     }
 
-    /* Send RED to all signals */
+    /* all-red */
     sem_mutex_lock(g_sem_id, SEM_SHM_WRITE);
+    for (int i = 0; i < NUM_SIGNALS; i++) {
+        g_shared->signal_state[i] = RED;
+    }
+    sem_mutex_unlock(g_sem_id, SEM_SHM_WRITE);
+
     for (int i = 0; i < NUM_SIGNALS; i++) {
         CommandMsg cmd;
         cmd.mtype = i + 1;
@@ -143,20 +159,42 @@ void send_yellow_then_red(void) {
         if (msgsnd(g_mqid[MQ_COMMANDS], &cmd, sizeof(cmd) - sizeof(long), 0) == -1) {
             perror("msgsnd(RED)");
         }
-        g_shared->signal_state[i] = RED;
     }
-    sem_mutex_unlock(g_sem_id, SEM_SHM_WRITE);
 
     /* All-red gap */
     start = time(NULL);
     while (time(NULL) - start < all_red_duration) {
         usleep(100000);
     }
+
+    /* EXTRA: Pedestrian clearance buffer 
+     * Wait until pedestrians clear OR timeout at ped_clearance_sec */
+    start = time(NULL);
+    int waited = 0;
+    while (waited < ped_clearance) {
+        /* Check if graphics process reports pedestrians still active */
+        if (!g_shared->ped_clearance_active) {
+            /* No pedestrians in crosswalk, can proceed early */
+            break;
+        }
+        sleep(1);
+        waited++;
+    }
+
+    LogMsg log_msg;
+    log_msg.mtype = 1;
+    log_msg.event_type = LOG_PHASE_CHANGE;
+    set_log_timestamp(&log_msg);
+    log_msg.source_pid = getpid();
+    snprintf(log_msg.message, sizeof(log_msg.message),
+        "Yellow+AllRed+Clearance completed (%ds+%ds+%ds)",
+        yellow_duration, all_red_duration, waited);
+    msgsnd(g_mqid[MQ_LOG], &log_msg, sizeof(log_msg) - sizeof(long), IPC_NOWAIT);
 }
 
 void transition_to(Phase next) {
     send_yellow_then_red();
-    apply_phase(next);  /* apply_phase now handles ped_signal[] uniformly */
+    apply_phase(next);
     if (next == PHASE_PEDESTRIAN) {
         sem_mutex_lock(g_sem_id, SEM_SHM_WRITE);
         g_shared->ped_crossing_active = 1;
@@ -259,23 +297,34 @@ Phase choose_next_phase(void) {
      * a guaranteed safe long crossing once every ~60-90 seconds, instead of
      * popping up irregularly based on request timing.
      *
-     * Empty left-turn phases are still skipped to avoid wasted dead-time. */
+     * A left-turn phase is skipped only when nothing waits for it, in
+     * either the detector count or the graphics sim. */
     static const Phase order[] = {
         PHASE_NS_STRAIGHT, PHASE_N_LEFT, PHASE_S_LEFT,
         PHASE_EW_STRAIGHT, PHASE_E_LEFT, PHASE_W_LEFT,
         PHASE_PEDESTRIAN
     };
     static const int order_len = sizeof(order) / sizeof(order[0]);
-    static int idx = -1;
+    /* start at NS_STRAIGHT's index: control already applied it at startup,
+     * so the first call here advances to N_LEFT (no NS phase twice in a row) */
+    static int idx = 0;
 
     for (int tries = 0; tries < order_len; tries++) {
         idx = (idx + 1) % order_len;
         Phase candidate = order[idx];
 
-        if (candidate == PHASE_N_LEFT && g_shared->vehicle_count[DIR_NORTH] == 0) continue;
-        if (candidate == PHASE_S_LEFT && g_shared->vehicle_count[DIR_SOUTH] == 0) continue;
-        if (candidate == PHASE_E_LEFT && g_shared->vehicle_count[DIR_EAST]  == 0) continue;
-        if (candidate == PHASE_W_LEFT && g_shared->vehicle_count[DIR_WEST]  == 0) continue;
+        if (candidate == PHASE_N_LEFT &&
+            g_shared->vehicle_count[DIR_NORTH] == 0 &&
+            g_shared->sim_lt_waiting[DIR_NORTH] == 0) continue;
+        if (candidate == PHASE_S_LEFT &&
+            g_shared->vehicle_count[DIR_SOUTH] == 0 &&
+            g_shared->sim_lt_waiting[DIR_SOUTH] == 0) continue;
+        if (candidate == PHASE_E_LEFT &&
+            g_shared->vehicle_count[DIR_EAST] == 0 &&
+            g_shared->sim_lt_waiting[DIR_EAST] == 0) continue;
+        if (candidate == PHASE_W_LEFT &&
+            g_shared->vehicle_count[DIR_WEST] == 0 &&
+            g_shared->sim_lt_waiting[DIR_WEST] == 0) continue;
 
         return candidate;
     }

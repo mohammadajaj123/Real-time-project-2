@@ -1,8 +1,11 @@
 #include "graphics.h"
+#include "ipc_util.h"
 #include <GL/glut.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern int g_sem_id;   /* inherited from main */
 
 /* ============================================================
  *  WORLD LAYOUT (top-down view, +y is north, +x is east)
@@ -78,6 +81,7 @@ typedef struct {
     float      ang;             /* current arc angle 0..pi/2 */
     int        yielding;        /* 1 = waiting for pedestrian on target crosswalk */
     float      r, g, b;         /* color */
+    int        is_emergency;    /* drawn as an ambulance */
 } Car;
 
 static Car cars[NUM_DIRS][MAX_CARS];
@@ -86,6 +90,23 @@ static IntersectionState *g_state = NULL;
 static int g_win_w = WIN_W, g_win_h = WIN_H;
 static long frame = 0;
 static long last_spawn[NUM_DIRS] = {0, 0, 0, 0};
+
+/* ============================================================
+ *  Emergency vehicle tracking (for the info panel).
+ *  The emergency vehicle is just a normal Car flagged is_emergency.
+ * ============================================================ */
+typedef enum {
+    EV_NONE = 0,
+    EV_APPROACHING,
+    EV_CROSSING,
+    EV_COMPLETED
+} EmergencyStatus;
+
+static int  g_prev_emergency = 0;       /* emergency_active last frame */
+static int  g_emg_dir = -1;             /* travel direction */
+static int  g_emg_idx = -1;             /* slot in cars[g_emg_dir] */
+static EmergencyStatus g_emg_status = EV_NONE;
+static long g_emg_completed_frame = 0;
 
 /* ============================================================
  *  Lane / signal lookup
@@ -385,6 +406,82 @@ static float dir_rotation(int dir) {
     return 0.0f;
 }
 
+/* ambulance: white body, red cross, flashing beacons */
+static void draw_ambulance(float cx, float cy, float rot_deg) {
+    glPushMatrix();
+    glTranslatef(cx, cy, 0);
+    glRotatef(rot_deg, 0, 0, 1);
+
+    /* White body */
+    glColor3f(0.97f, 0.97f, 0.97f);
+    glBegin(GL_QUADS);
+    glVertex2f(-CAR_W/2, -CAR_LEN/2);
+    glVertex2f( CAR_W/2, -CAR_LEN/2);
+    glVertex2f( CAR_W/2,  CAR_LEN/2);
+    glVertex2f(-CAR_W/2,  CAR_LEN/2);
+    glEnd();
+
+    /* red stripe */
+    glColor3f(0.85f, 0.12f, 0.12f);
+    glBegin(GL_QUADS);
+    glVertex2f(-CAR_W/2, -CAR_LEN/2 + 4);
+    glVertex2f( CAR_W/2, -CAR_LEN/2 + 4);
+    glVertex2f( CAR_W/2, -CAR_LEN/2 + 8);
+    glVertex2f(-CAR_W/2, -CAR_LEN/2 + 8);
+    glEnd();
+
+    /* roof cross */
+    glColor3f(0.88f, 0.10f, 0.10f);
+    glBegin(GL_QUADS);
+    glVertex2f(-1.6f, -5.0f); glVertex2f( 1.6f, -5.0f);
+    glVertex2f( 1.6f,  5.0f); glVertex2f(-1.6f,  5.0f);
+    glVertex2f(-5.0f, -1.6f); glVertex2f( 5.0f, -1.6f);
+    glVertex2f( 5.0f,  1.6f); glVertex2f(-5.0f,  1.6f);
+    glEnd();
+
+    /* Windshield */
+    glColor3f(0.12f, 0.22f, 0.38f);
+    glBegin(GL_QUADS);
+    glVertex2f(-CAR_W/2 + 2,  CAR_LEN/2 - 7);
+    glVertex2f( CAR_W/2 - 2,  CAR_LEN/2 - 7);
+    glVertex2f( CAR_W/2 - 2,  CAR_LEN/2 - 2);
+    glVertex2f(-CAR_W/2 + 2,  CAR_LEN/2 - 2);
+    glEnd();
+
+    /* flashing beacons */
+    int on = (frame / 4) % 2;
+    if (on) { disc(-3.6f, CAR_LEN/2 - 2.5f, 3.0f, 1.0f, 0.10f, 0.10f);
+              disc( 3.6f, CAR_LEN/2 - 2.5f, 3.0f, 0.15f, 0.35f, 1.0f); }
+    else    { disc(-3.6f, CAR_LEN/2 - 2.5f, 3.0f, 0.15f, 0.35f, 1.0f);
+              disc( 3.6f, CAR_LEN/2 - 2.5f, 3.0f, 1.0f, 0.10f, 0.10f); }
+
+    /* outline */
+    glColor3f(0.65f, 0.0f, 0.0f);
+    glLineWidth(2.0f);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(-CAR_W/2, -CAR_LEN/2);
+    glVertex2f( CAR_W/2, -CAR_LEN/2);
+    glVertex2f( CAR_W/2,  CAR_LEN/2);
+    glVertex2f(-CAR_W/2,  CAR_LEN/2);
+    glEnd();
+    glLineWidth(1.0f);
+
+    glPopMatrix();
+}
+
+/* translucent halo around the ambulance so it stands out */
+static void draw_emergency_halo(float cx, float cy) {
+    float pulse = 15.0f + 4.0f * sinf((float)frame * 0.25f);
+    glColor4f(1.0f, 0.15f, 0.15f, 0.28f);
+    glBegin(GL_TRIANGLE_FAN);
+    glVertex2f(cx, cy);
+    for (int k = 0; k <= 20; k++) {
+        float a = 2.0f * 3.14159265f * k / 20.0f;
+        glVertex2f(cx + pulse * cosf(a), cy + pulse * sinf(a));
+    }
+    glEnd();
+}
+
 static void draw_all_cars(void) {
     for (int d = 0; d < NUM_DIRS; d++) {
         for (int i = 0; i < MAX_CARS; i++) {
@@ -398,7 +495,12 @@ static void draw_all_cars(void) {
                 if (c->intent == MOVE_RIGHT) delta = -delta;
                 rot += delta;
             }
-            draw_one_car(c->x, c->y, rot, c->r, c->g, c->b);
+            if (c->is_emergency) {
+                draw_emergency_halo(c->x, c->y);
+                draw_ambulance(c->x, c->y, rot);
+            } else {
+                draw_one_car(c->x, c->y, rot, c->r, c->g, c->b);
+            }
 
             /* Yielding indicator: small yellow triangle above the car */
             if (c->yielding) {
@@ -459,6 +561,7 @@ static void spawn_car(int d) {
     c->turn_done = 0;
     c->ang = 0;
     c->yielding = 0;
+    c->is_emergency = 0;
 
     /* Pick a random color */
     static const float palette[][3] = {
@@ -514,8 +617,7 @@ static float distance_to_car_ahead(int d, int self_idx) {
  *   guarantee pedestrians are DONT_WALK during all STRAIGHT phases,
  *   so this single condition is safe by construction. */
 static int right_turn_permitted(int d) {
-    SignalID own_sr = lane_signal(d, MOVE_STRAIGHT);
-    return g_state->signal_state[own_sr] == GREEN;
+    return can_turn_right((Direction)d, g_state);
 }
 
 static void update_cars(void) {
@@ -745,6 +847,104 @@ static void maybe_spawn(void) {
 }
 
 /* ============================================================
+ *  Emergency vehicle: spawn, tracking and demand feedback
+ * ============================================================ */
+
+/* spawn the ambulance going straight through direction d */
+static void spawn_emergency_vehicle(int d) {
+    int slot = -1;
+    for (int i = 0; i < MAX_CARS; i++) {
+        if (!cars[d][i].active) { slot = i; break; }
+    }
+    if (slot < 0) {
+        /* lane full - reuse the least-advanced car's slot */
+        float least = 1e18f;
+        slot = 0;
+        for (int i = 0; i < MAX_CARS; i++) {
+            float prog;
+            switch (d) {
+                case DIR_NORTH: prog =  cars[d][i].y; break;
+                case DIR_SOUTH: prog = -cars[d][i].y; break;
+                case DIR_EAST:  prog =  cars[d][i].x; break;
+                default:        prog = -cars[d][i].x; break;
+            }
+            if (prog < least) { least = prog; slot = i; }
+        }
+    }
+
+    Car *c = &cars[d][slot];
+    memset(c, 0, sizeof(*c));
+    c->active = 1;
+    c->intent = MOVE_STRAIGHT;
+    c->is_emergency = 1;
+    c->r = 0.97f; c->g = 0.97f; c->b = 0.97f;
+
+    float lane_perp = lane_coord(d, MOVE_STRAIGHT);
+    switch (d) {
+        case DIR_NORTH: c->x = lane_perp; c->y = -CAR_LEN; break;
+        case DIR_SOUTH: c->x = lane_perp; c->y = g_win_h + CAR_LEN; break;
+        case DIR_EAST:  c->y = lane_perp; c->x = -CAR_LEN; break;
+        case DIR_WEST:  c->y = lane_perp; c->x = g_win_w + CAR_LEN; break;
+    }
+
+    g_emg_dir = d;
+    g_emg_idx = slot;
+    g_emg_status = EV_APPROACHING;
+}
+
+/* spawn the ambulance on a new emergency and track its status */
+static void update_emergency_vehicle(void) {
+    int cur = g_state->emergency_active;
+
+    /* new emergency */
+    if (cur && !g_prev_emergency) {
+        spawn_emergency_vehicle(g_state->emergency_dir);
+    }
+    g_prev_emergency = cur;
+
+    if (g_emg_idx >= 0) {
+        Car *e = &cars[g_emg_dir][g_emg_idx];
+        if (!e->active || !e->is_emergency) {
+            /* drove off-screen */
+            g_emg_status = EV_COMPLETED;
+            g_emg_completed_frame = frame;
+            g_emg_idx = -1;
+        } else if (e->in_box) {
+            g_emg_status = EV_CROSSING;
+        } else {
+            g_emg_status = EV_APPROACHING;
+        }
+    } else if (g_emg_status == EV_COMPLETED) {
+        /* hold COMPLETED a moment, then clear the panel */
+        if (frame - g_emg_completed_frame > 75) {
+            g_emg_status = EV_NONE;
+        }
+    }
+}
+
+/* publish live queue lengths to shared memory. a car counts as waiting
+ * while it's active and hasn't entered the intersection yet, so the count
+ * drops as a direction clears instead of only ever growing. */
+static void publish_sim_demand(void) {
+    int total[NUM_DIRS] = {0, 0, 0, 0};
+    int lt[NUM_DIRS] = {0, 0, 0, 0};
+    for (int d = 0; d < NUM_DIRS; d++) {
+        for (int i = 0; i < MAX_CARS; i++) {
+            Car *c = &cars[d][i];
+            if (!c->active || c->in_box) continue;
+            total[d]++;
+            if (c->intent == MOVE_LEFT) lt[d]++;
+        }
+    }
+    sem_mutex_lock(g_sem_id, SEM_SHM_WRITE);
+    for (int d = 0; d < NUM_DIRS; d++) {
+        g_state->sim_waiting[d] = total[d];
+        g_state->sim_lt_waiting[d] = lt[d];
+    }
+    sem_mutex_unlock(g_sem_id, SEM_SHM_WRITE);
+}
+
+/* ============================================================
  *  Status overlay (top + bottom bars)
  * ============================================================ */
 
@@ -773,10 +973,10 @@ static void draw_overlay(void) {
 
     snprintf(buf, sizeof(buf),
              "Vehicles waiting:    N=%2d   S=%2d   E=%2d   W=%2d",
-             g_state->vehicle_count[DIR_NORTH],
-             g_state->vehicle_count[DIR_SOUTH],
-             g_state->vehicle_count[DIR_EAST],
-             g_state->vehicle_count[DIR_WEST]);
+             g_state->sim_waiting[DIR_NORTH],
+             g_state->sim_waiting[DIR_SOUTH],
+             g_state->sim_waiting[DIR_EAST],
+             g_state->sim_waiting[DIR_WEST]);
     text_at(15, 50, buf, GLUT_BITMAP_9_BY_15);
 
     snprintf(buf, sizeof(buf),
@@ -792,14 +992,6 @@ static void draw_overlay(void) {
     glColor3f(0.7f, 0.7f, 0.7f);
     text_at(15, 12, buf, GLUT_BITMAP_8_BY_13);
 
-    /* Emergency banner (flashing) */
-    if (g_state->emergency_active) {
-        if ((frame / 8) % 2 == 0) glColor3f(1.0f, 0.10f, 0.10f);
-        else                       glColor3f(1.0f, 0.60f, 0.10f);
-        snprintf(buf, sizeof(buf), "*** EMERGENCY: %s ***",
-                 direction_to_string(g_state->emergency_dir));
-        text_at(g_win_w - 280, 55, buf, GLUT_BITMAP_HELVETICA_18);
-    }
     if (g_state->ped_crossing_active) {
         glColor3f(0.30f, 1.0f, 0.30f);
         text_at(g_win_w - 280, 30, "PEDESTRIAN CROSSING ACTIVE",
@@ -1029,6 +1221,69 @@ static void draw_safety_overlay(void) {
 }
 
 /* ============================================================
+ *  Emergency vehicle info panel (source, destination, status)
+ * ============================================================ */
+static void draw_emergency_panel(void) {
+    if (g_emg_status == EV_NONE) return;
+
+    float x0 = g_win_w - 286, x1 = g_win_w - 12;
+    float y1 = g_win_h - 54,  y0 = y1 - 150;
+
+    /* Panel background */
+    glColor4f(0.10f, 0.02f, 0.02f, 0.92f);
+    glBegin(GL_QUADS);
+    glVertex2f(x0, y0); glVertex2f(x1, y0);
+    glVertex2f(x1, y1); glVertex2f(x0, y1);
+    glEnd();
+
+    /* Flashing border */
+    int fl = (frame / 6) % 2;
+    if (fl) glColor3f(1.0f, 0.15f, 0.15f);
+    else    glColor3f(1.0f, 0.65f, 0.10f);
+    glLineWidth(2.5f);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(x0, y0); glVertex2f(x1, y0);
+    glVertex2f(x1, y1); glVertex2f(x0, y1);
+    glEnd();
+    glLineWidth(1.0f);
+
+    char buf[128];
+    float tx = x0 + 14;
+
+    /* Title */
+    if (fl) glColor3f(1.0f, 0.30f, 0.30f);
+    else    glColor3f(1.0f, 0.85f, 0.25f);
+    text_at(tx, y1 - 24, "EMERGENCY VEHICLE", GLUT_BITMAP_HELVETICA_18);
+
+    glColor3f(0.95f, 0.95f, 0.95f);
+    snprintf(buf, sizeof(buf), "From:    %s",
+             direction_to_string(g_state->emergency_from));
+    text_at(tx, y1 - 48, buf, GLUT_BITMAP_9_BY_15);
+
+    snprintf(buf, sizeof(buf), "To:      %s",
+             direction_to_string(g_state->emergency_to));
+    text_at(tx, y1 - 67, buf, GLUT_BITMAP_9_BY_15);
+
+    snprintf(buf, sizeof(buf), "Heading: %s",
+             direction_to_string(g_state->emergency_dir));
+    text_at(tx, y1 - 86, buf, GLUT_BITMAP_9_BY_15);
+
+    const char *st = "-";
+    if      (g_emg_status == EV_APPROACHING) { st = "APPROACHING";
+             glColor3f(1.0f, 0.90f, 0.30f); }
+    else if (g_emg_status == EV_CROSSING)    { st = "CROSSING INTERSECTION";
+             glColor3f(1.0f, 0.55f, 0.15f); }
+    else if (g_emg_status == EV_COMPLETED)   { st = "COMPLETED";
+             glColor3f(0.35f, 1.0f, 0.35f); }
+    snprintf(buf, sizeof(buf), "Status:  %s", st);
+    text_at(tx, y1 - 109, buf, GLUT_BITMAP_9_BY_15);
+
+    glColor3f(0.62f, 0.62f, 0.68f);
+    text_at(tx, y1 - 132, "Tracked: flashing white ambulance",
+            GLUT_BITMAP_8_BY_13);
+}
+
+/* ============================================================
  *  GLUT callbacks
  * ============================================================ */
 
@@ -1047,6 +1302,7 @@ static void display_cb(void) {
     draw_ped_signals();
     draw_safety_overlay();
     draw_overlay();
+    draw_emergency_panel();
 
     glutSwapBuffers();
 }
@@ -1064,8 +1320,10 @@ static void timer_cb(int v) {
     (void)v;
     frame++;
     update_cars();
+    update_emergency_vehicle();
     update_peds();
     maybe_spawn();
+    publish_sim_demand();
     glutPostRedisplay();
     glutTimerFunc(40, timer_cb, 0);   /* 25 fps */
 }

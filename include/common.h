@@ -10,9 +10,9 @@
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/msg.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <signal.h>
-#include <wait.h>
 #include <errno.h>
 
 /* =============== Enumerations =============== */
@@ -117,15 +117,22 @@ typedef struct {
     int vehicle_count[NUM_DIRS];
     time_t dir_green_last_time[NUM_DIRS];
 
+    /* live queue lengths from the graphics sim (cars waiting per approach) */
+    int sim_waiting[NUM_DIRS];
+    int sim_lt_waiting[NUM_DIRS];   /* left-turn subset */
+
     /* Pedestrian state */
     int ped_request[NUM_DIRS];      /* 1 = pending button press, 0 = idle */
     int ped_crossing_active;        /* 1 = pedestrian phase active */
     PedState ped_signal[NUM_DIRS];  /* WALK / DONT_WALK per crosswalk */
     time_t ped_request_time[NUM_DIRS]; /* when each request was made */
+    int ped_clearance_active;       /* 1 if pedestrians still in crosswalk */
 
     /* Emergency state */
     int emergency_active;
-    Direction emergency_dir;
+    Direction emergency_dir;        /* travel direction */
+    Direction emergency_from;       /* entry arm */
+    Direction emergency_to;         /* exit arm */
     time_t emergency_start_time;
 
     /* Violation counters */
@@ -137,9 +144,11 @@ typedef struct {
 
     /* Config mirror */
     int min_green_sec;
+    int first_ns_green_sec;         /* first NS phase only */
     int yellow_sec;
     int all_red_sec;
     int ped_crossing_sec;
+    int ped_clearance_sec;
     int max_wait_sec;
     int emergency_response_sec;
 } IntersectionState;
@@ -204,6 +213,7 @@ const char *phase_to_string(Phase p);
 const char *signal_to_string(SignalID s);
 const char *direction_to_string(Direction d);
 const char *light_state_to_string(LightState ls);
+Direction opposite_direction(Direction d);
 void set_log_timestamp(LogMsg *msg);
 
 /* Safety / right-turn helpers (reference Section 6, 3.3) */
@@ -222,4 +232,4 @@ Direction right_turn_target(Direction from);
 SignalID  right_turn_target_signal(Direction from);
 Direction right_turn_ped_to_check(Direction from);
 
-#endif
+#endif  

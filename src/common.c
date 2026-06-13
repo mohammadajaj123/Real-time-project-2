@@ -183,24 +183,26 @@ int can_turn_right(Direction from, const IntersectionState *s) {
     SignalID own_str, target_str;
     Direction conflict_ped;
     switch (from) {
-        case DIR_NORTH:  /* N to W (right) */
-            own_str = SIGNAL_N_SR; target_str = SIGNAL_W_SR; conflict_ped = DIR_WEST; break;
-        case DIR_SOUTH:  /* S to E */
-            own_str = SIGNAL_S_SR; target_str = SIGNAL_E_SR; conflict_ped = DIR_EAST; break;
-        case DIR_EAST:   /* E to N */
-            own_str = SIGNAL_E_SR; target_str = SIGNAL_N_SR; conflict_ped = DIR_NORTH; break;
-        case DIR_WEST:   /* W to S */
-            own_str = SIGNAL_W_SR; target_str = SIGNAL_S_SR; conflict_ped = DIR_SOUTH; break;
-        default: return 0;
+    case DIR_NORTH:  /* N to E (right) */
+        own_str = SIGNAL_N_SR; target_str = SIGNAL_E_SR; conflict_ped = DIR_EAST; break;
+    case DIR_SOUTH:  /* S to W */
+        own_str = SIGNAL_S_SR; target_str = SIGNAL_W_SR; conflict_ped = DIR_WEST; break;
+    case DIR_EAST:   /* E to S */
+        own_str = SIGNAL_E_SR; target_str = SIGNAL_S_SR; conflict_ped = DIR_SOUTH; break;
+    case DIR_WEST:   /* W to N */
+        own_str = SIGNAL_W_SR; target_str = SIGNAL_N_SR; conflict_ped = DIR_NORTH; break;
+    default: return 0;
     }
-    /* Condition A: own straight green OR target's straight green */
-    int traffic_ok = (s->signal_state[own_str] == GREEN) ||
-                     (s->signal_state[target_str] == GREEN);
-    /* Condition B: target pedestrian is in DONT_WALK */
-    int ped_ok = (s->ped_signal[conflict_ped] == DONT_WALK);
-    /* Condition C: no emergency conflicting with this turn's path */
-    int emg_ok = !s->emergency_active;
-    return traffic_ok && ped_ok && emg_ok;
+    /* pedestrian on the target crosswalk must be stopped */
+    if (s->ped_signal[conflict_ped] != DONT_WALK) return 0;
+
+    /* own straight signal green: protected turn, safe even in an emergency */
+    if (s->signal_state[own_str] == GREEN) return 1;
+
+    /* merging into the target lane is only allowed when there's no emergency */
+    if (!s->emergency_active && s->signal_state[target_str] == GREEN) return 1;
+
+    return 0;
 }
 
 const char *signal_to_string(SignalID s) {
@@ -224,6 +226,17 @@ const char *direction_to_string(Direction d) {
         case DIR_EAST:  return "EAST";
         case DIR_WEST:  return "WEST";
         default:        return "UNKNOWN";
+    }
+}
+
+/* opposite compass direction */
+Direction opposite_direction(Direction d) {
+    switch (d) {
+        case DIR_NORTH: return DIR_SOUTH;
+        case DIR_SOUTH: return DIR_NORTH;
+        case DIR_EAST:  return DIR_WEST;
+        case DIR_WEST:  return DIR_EAST;
+        default:        return DIR_NORTH;
     }
 }
 

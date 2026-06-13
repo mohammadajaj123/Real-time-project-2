@@ -32,6 +32,9 @@ void run_intersection_control(void) {
 
     EventMsg event;
 
+    /* 0 = the startup NS phase (uses first_ns_green_sec); bumped each transition */
+    long phase_index = 0;
+
     while (g_shared->system_running) {
         /* Non-blocking receive of events.  msgtyp=0 means "any message,
          * FIFO order" which lets us receive vehicle/pedestrian/emergency
@@ -47,9 +50,12 @@ void run_intersection_control(void) {
                 g_shared->ped_request[event.direction] = 1;
                 sem_mutex_unlock(g_sem_id, SEM_SHM_WRITE);
             } else if (event.mtype == EVENT_EMERGENCY) {
+                /* direction = travel direction; derive the entry/exit arms */
                 sem_mutex_lock(g_sem_id, SEM_SHM_WRITE);
                 g_shared->emergency_active = 1;
                 g_shared->emergency_dir = event.direction;
+                g_shared->emergency_from = opposite_direction(event.direction);
+                g_shared->emergency_to = event.direction;
                 g_shared->emergency_start_time = time(NULL);
                 sem_mutex_unlock(g_sem_id, SEM_SHM_WRITE);
 
@@ -59,7 +65,9 @@ void run_intersection_control(void) {
                 set_log_timestamp(&log_msg);
                 log_msg.source_pid = getpid();
                 snprintf(log_msg.message, sizeof(log_msg.message),
-                    "Emergency vehicle from %s", direction_to_string(event.direction));
+                    "Emergency vehicle entering from %s, heading to %s",
+                    direction_to_string(g_shared->emergency_from),
+                    direction_to_string(g_shared->emergency_to));
                 msgsnd(g_mqid[MQ_LOG], &log_msg, sizeof(log_msg) - sizeof(long), IPC_NOWAIT);
             } else if (event.mtype == EVENT_CLEAR_EMG) {
                 sem_mutex_lock(g_sem_id, SEM_SHM_WRITE);
@@ -87,25 +95,67 @@ void run_intersection_control(void) {
             }
         }
 
-        /* Compute phase duration based on vehicle demand */
-        int phase_dur = g_shared->min_green_sec;
-        int max_vehicles = 0;
-        for (int i = 0; i < NUM_DIRS; i++) {
-            if (g_shared->vehicle_count[i] > max_vehicles) {
-                max_vehicles = g_shared->vehicle_count[i];
-            }
+        /* emergency: interrupt the schedule now. transition_to() still
+         * runs green -> yellow -> all-red before the emergency green. */
+        if (g_shared->emergency_active &&
+            g_shared->active_phase != PHASE_EMERGENCY) {
+            transition_to(PHASE_EMERGENCY);
+            verify_no_conflicts();
+            phase_index++;
+            sleep(1);
+            continue;
         }
-        /* Extension: add 1 second per 5 vehicles, capped at 2x min_green */
-        int extension = (max_vehicles > 5) ? (max_vehicles / 5) : 0;
-        phase_dur += (extension < g_shared->min_green_sec) ? extension : g_shared->min_green_sec;
+
+        /* emergency over: go back to the normal rotation */
+        if (!g_shared->emergency_active &&
+            g_shared->active_phase == PHASE_EMERGENCY) {
+            sem_mutex_lock(g_sem_id, SEM_SHM_WRITE);
+            g_shared->dir_green_last_time[g_shared->emergency_dir] = time(NULL);
+            sem_mutex_unlock(g_sem_id, SEM_SHM_WRITE);
+            Phase next = choose_next_phase();
+            transition_to(next);
+            verify_no_conflicts();
+            phase_index++;
+            sleep(1);
+            continue;
+        }
+
+        /* first phase is fixed length; later ones get a small extension
+         * based on how many vehicles are waiting */
+        int phase_dur;
+        if (phase_index == 0) {
+            phase_dur = g_shared->first_ns_green_sec;
+        } else {
+            phase_dur = g_shared->min_green_sec;
+            int max_vehicles = 0;
+            for (int i = 0; i < NUM_DIRS; i++) {
+                if (g_shared->vehicle_count[i] > max_vehicles) {
+                    max_vehicles = g_shared->vehicle_count[i];
+                }
+            }
+            /* +1s per 5 vehicles, capped at min_green */
+            int extension = (max_vehicles > 5) ? (max_vehicles / 5) : 0;
+            phase_dur += (extension < g_shared->min_green_sec)
+                         ? extension : g_shared->min_green_sec;
+        }
 
         /* Check if current phase duration exceeded */
         time_t phase_elapsed = time(NULL) - g_shared->phase_start_time;
         if (phase_elapsed >= phase_dur) {
+            /* still in emergency: keep the lights, just reset the timer */
+            if (g_shared->emergency_active &&
+                g_shared->active_phase == PHASE_EMERGENCY) {
+                sem_mutex_lock(g_sem_id, SEM_SHM_WRITE);
+                g_shared->phase_start_time = time(NULL);
+                sem_mutex_unlock(g_sem_id, SEM_SHM_WRITE);
+                sleep(1);
+                continue;
+            }
+
             /* Update last green time for active direction(s) */
             sem_mutex_lock(g_sem_id, SEM_SHM_WRITE);
 
-            switch (g_shared->active_phase) {
+                        switch (g_shared->active_phase) {
                 case PHASE_NS_STRAIGHT:
                     g_shared->dir_green_last_time[DIR_NORTH] = time(NULL);
                     g_shared->dir_green_last_time[DIR_SOUTH] = time(NULL);
@@ -116,9 +166,13 @@ void run_intersection_control(void) {
                     break;
                 case PHASE_N_LEFT:
                     g_shared->dir_green_last_time[DIR_NORTH] = time(NULL);
+                    if (g_shared->vehicle_count[DIR_NORTH] > 0)
+                        g_shared->vehicle_count[DIR_NORTH]--;
                     break;
                 case PHASE_S_LEFT:
                     g_shared->dir_green_last_time[DIR_SOUTH] = time(NULL);
+                    if (g_shared->vehicle_count[DIR_SOUTH] > 0)
+                        g_shared->vehicle_count[DIR_SOUTH]--;
                     break;
                 case PHASE_EW_STRAIGHT:
                     g_shared->dir_green_last_time[DIR_EAST] = time(NULL);
@@ -130,9 +184,13 @@ void run_intersection_control(void) {
                     break;
                 case PHASE_E_LEFT:
                     g_shared->dir_green_last_time[DIR_EAST] = time(NULL);
+                    if (g_shared->vehicle_count[DIR_EAST] > 0)
+                        g_shared->vehicle_count[DIR_EAST]--;
                     break;
                 case PHASE_W_LEFT:
                     g_shared->dir_green_last_time[DIR_WEST] = time(NULL);
+                    if (g_shared->vehicle_count[DIR_WEST] > 0)
+                        g_shared->vehicle_count[DIR_WEST]--;
                     break;
                 case PHASE_EMERGENCY:
                     g_shared->dir_green_last_time[g_shared->emergency_dir] = time(NULL);
@@ -147,6 +205,7 @@ void run_intersection_control(void) {
             Phase next = choose_next_phase();
             transition_to(next);
             verify_no_conflicts();
+            phase_index++;
         }
 
         sleep(1);

@@ -11,7 +11,11 @@ static FILE *logfile = NULL;
 static void on_terminate(int sig) {
     (void)sig;
     if (logfile) {
-        fprintf(logfile, "[%s] Logger shutting down\n", __TIME__);
+        time_t now = time(NULL);
+        struct tm *tm_info = localtime(&now);
+        char time_str[32];
+        strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", tm_info);
+        fprintf(logfile, "[%s] Logger shutting down\n", time_str);
         fclose(logfile);
     }
     if (g_shared) {
